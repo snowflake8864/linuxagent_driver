@@ -66,6 +66,7 @@ CLOSE_LSM_FORCED_VERSIONS = \
     4.19.90-25.10.v2101.ky10.aarch64 \
     4.19.90-25.2.v2101.gfb01.ky10.aarch64\
     4.19.90-89.40.v2401.ky10.x86_64\
+    4.19.90-89.31.v2401.ky10.aarch64 \
     4.19.90-52.23.v2207.gfb01.ky10.aarch64 
 
 ifeq ($(filter $(KVER), $(CLOSE_LSM_FORCED_VERSIONS)), $(KVER))
