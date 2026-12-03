@@ -16,6 +16,17 @@
 #include "utils/var_proc.h"
 #include "process_rules.h"
 
+/*
+ * 2.6.32 没有 READ_ONCE/WRITE_ONCE（3.2 才引入）。
+ * 用 volatile 访问提供等价的单次读/写语义；新内核已定义时不覆盖。
+ */
+#ifndef READ_ONCE
+#define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
+#endif
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, val) (*(volatile typeof(x) *)&(x) = (val))
+#endif
+
 #define HASH_BITS 10
 #define HASH_SIZE (1 << HASH_BITS)
 static struct hlist_head process_hash[HASH_SIZE];
