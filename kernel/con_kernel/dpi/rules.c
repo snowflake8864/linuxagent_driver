@@ -117,6 +117,7 @@ static int  load_rule(rule_entry_t *rule, const char *pattern_list, const uint32
     int num_toks;
     int i;
 
+    rule->root_len = 0;
     //target_id =  app_class->type_id;
     toks = mSplit(pattern_list, ">", 12, &num_toks, 0);
     LOG_INFO("pattern_list[%s],id:%d, num_toks:%d\n",pattern_list, id, num_toks);
@@ -132,6 +133,26 @@ static int  load_rule(rule_entry_t *rule, const char *pattern_list, const uint32
             goto out;
         }
         LOG_INFO("===================================\n");
+        if (i == 0) {
+            /* 第一条 pattern 是规则的路径根；记下来供目录 rename 反向包含判断。
+             * 后缀 pattern（.doc 之类）不以 '/' 开头，不会误记。 */
+            rule->root_flags = 0;
+            if (pattern->pattern[0] == '/') {
+                uint16_t n = pattern->pattern_len;
+                if (n >= DPI_RULE_ROOT_MAX) {
+                    n = DPI_RULE_ROOT_MAX - 1;
+                }
+                memcpy(rule->root, pattern->pattern, n);
+                rule->root[n] = '\0';
+                if (pattern->isnot_extend) {
+                    rule->root_flags |= RULE_ROOT_F_ISNOT_EXTEND;
+                }
+                if (pattern->pkt_len == -1) {
+                    rule->root_flags |= RULE_ROOT_F_EXACT;
+                }
+                rule->root_len = n;
+            }
+        }
         if(i == 0)
             pattern->first = 1;
         if(i == (num_toks - 1))
@@ -777,5 +798,130 @@ rule_entry_t * get_rules_rcu_lock(void)
     rcu_read_lock();
     entrys = rcu_dereference(dpi_rules.entrys);
     return entrys;
+}
+
+/* path 是否是 root 的严格祖先（不含相等）；路径比较与 AC 一致，大小写不敏感 */
+static int dir_path_is_strict_ancestor(const char *anc, size_t anc_len,
+                                       const char *desc, size_t desc_len)
+{
+    if (!anc || !desc || anc_len == 0 || desc_len == 0) {
+        return 0;
+    }
+    while (anc_len > 1 && anc[anc_len - 1] == '/') {
+        anc_len--;
+    }
+    while (desc_len > 1 && desc[desc_len - 1] == '/') {
+        desc_len--;
+    }
+    if (anc_len >= desc_len) {
+        return 0;
+    }
+    if (anc_len == 1 && anc[0] == '/') {
+        return 1;
+    }
+    if (strncasecmp(anc, desc, anc_len) != 0) {
+        return 0;
+    }
+    return desc[anc_len] == '/';
+}
+
+/* path 是否落在规则根的保护范围内（含相等）。目录 rename 不做文件后缀过滤，
+ * 因此后缀规则也要按根的递归属性判断：exact=只保护根本身，isnot_extend=根和
+ * 直接子目录，其余=根及任意后代。 */
+static int dir_path_in_root_scope(const char *path, size_t len,
+                                  const char *root, size_t root_len, uint8_t flags)
+{
+    size_t i;
+    size_t parent_len;
+
+    if (!path || !root || len == 0 || root_len == 0) {
+        return 0;
+    }
+    while (root_len > 1 && root[root_len - 1] == '/') {
+        root_len--;
+    }
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
+
+    if (len == root_len && strncasecmp(path, root, len) == 0) {
+        return 1;
+    }
+    if (flags & RULE_ROOT_F_EXACT) {
+        return 0;
+    }
+    if (!(flags & RULE_ROOT_F_ISNOT_EXTEND)) {
+        return dir_path_is_strict_ancestor(root, root_len, path, len);
+    }
+
+    /* isnot_extend: 只允许根的直接子目录 */
+    i = len;
+    while (i > 0 && path[i - 1] != '/') {
+        i--;
+    }
+    if (i == 0) {
+        return 0;
+    }
+    parent_len = i - 1;
+    if (parent_len == 0) {
+        return (root_len == 1 && root[0] == '/');
+    }
+    return parent_len == root_len && strncasecmp(path, root, root_len) == 0;
+}
+
+int dpi_rules_collect_dir_hits(const char *path, size_t len,
+                               struct dir_rule_hit *out, int max)
+{
+    rule_entry_t *entrys;
+    int i;
+    int n = 0;
+
+    if (!path || !out || max <= 0) {
+        return 0;
+    }
+    len = strnlen(path, len);
+    if (len == 0) {
+        return 0;
+    }
+
+    rcu_read_lock();
+    entrys = rcu_dereference(dpi_rules.entrys);
+    for (i = 0; entrys && i < DPI_RULES_MAX_COUNT && entrys[i].name[0] != '\0'; i++) {
+        rule_entry_t *r = &entrys[i];
+        int hit = 0;
+
+        if (r->root_len == 0) {
+            continue;
+        }
+        if (r->type != 1 && r->type != 2) {
+            continue;
+        }
+        if (r->action != 0 && r->action != 3) {
+            continue;
+        }
+
+        /* 移动祖先目录：普通目录规则和后缀规则都会把受保护子树带走。
+         * 注意方向是“path 是规则根的祖先”。 */
+        if (dir_path_is_strict_ancestor(path, len, r->root, r->root_len)) {
+            hit = 1;
+        } else if (r->action == 3) {
+            /* 后缀规则：目录 rename 跳过文件后缀过滤（对齐 255e189） */
+            hit = dir_path_in_root_scope(path, len, r->root, r->root_len, r->root_flags);
+        }
+        if (!hit) {
+            continue;
+        }
+
+        out[n].type = r->type;
+        out[n].action = r->action;
+        out[n].protect_rw = r->protect_rw;
+        out[n].tpnc = r->tpnc;
+        if (++n >= max) {
+            break;
+        }
+    }
+    rcu_read_unlock();
+
+    return n;
 }
 

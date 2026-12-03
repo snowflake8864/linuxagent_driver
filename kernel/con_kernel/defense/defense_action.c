@@ -795,6 +795,126 @@ static inline int send_self_protect_data_to_user(
 }
 
 
+/* 目录 rename 的反向包含检查。
+ * AC 只能发现“规则路径是操作路径前缀”的情况：移动受保护目录的祖先时，
+ * 操作路径比规则路径短，永远不会命中。这里按规则根路径补一次判断：
+ *   1) path 是规则根的祖先；
+ *   2) action=3 的后缀规则：目录 rename 忽略文件后缀过滤（对齐 255e189）。
+ * 严格语义：覆盖该目录的规则里，任意一条“阻塞且不受信任”就拦截。
+ * 只拷贝命中快照后再做 exe/md5 查询，避免在 RCU 临界区里做可能睡眠的操作。 */
+static int file_audit_dir_rename(const int action, pid_t pid,
+                                 const char *filepath, size_t len)
+{
+    struct dir_rule_hit hits[DPI_RULES_MAX_COUNT];
+    char process[512];
+    uint8_t process_md5[16];
+    int have_process = 0;
+    int md5_ok = 0;
+    int n;
+    int i;
+    int nDeny = 0;
+    int tamper_hit = 0;
+    int lesuo_hit = 0;
+    uint8_t tamper_rw = 0;
+    uint8_t lesuo_rw = 0;
+
+    if (action != FILE_RENAME) {
+        return 0;
+    }
+
+    n = dpi_rules_collect_dir_hits(filepath, len, hits, DPI_RULES_MAX_COUNT);
+    if (n <= 0) {
+        return 0;
+    }
+
+    for (i = 0; i < n; i++) {
+        struct dir_rule_hit *hit = &hits[i];
+        int trusted = 0;
+
+        if (hit->type == TAMPER_PROTECTION_TYPE) {
+            if (!is_defense_enable() || !is_file_enable()) {
+                continue;
+            }
+            /* 防篡改规则必须显式打开 rename 位 */
+            if ((hit->protect_rw & 0x08) == 0) {
+                continue;
+            }
+        } else if (hit->type == LESOU_PROTECTION_TYPE) {
+            if (!is_defense_enable() || !is_expoit_enable()) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        if (hit->tpnc > 0) {
+            if (!have_process) {
+                have_process = 1;
+                memset(process, 0, sizeof(process));
+                if (!in_interrupt() && current->mm != NULL) {
+                    if (get_process_executable_path(current, process,
+                                                    sizeof(process) - 1) == -1) {
+                        strncpy(process, CURRENT_COMM, sizeof(process) - 1);
+                    }
+                } else {
+                    strncpy(process, CURRENT_COMM, sizeof(process) - 1);
+                }
+                if (get_process_md5(process, process_md5) == 0) {
+                    md5_ok = 1;
+                }
+            }
+            if (md5_ok &&
+                find_true_process(process_md5, hit->tpnc,
+                                  hit->type == LESOU_PROTECTION_TYPE ? 99 : 88)) {
+                trusted = 1;
+            }
+        }
+        if (trusted) {
+            continue;
+        }
+
+        if (hit->type == LESOU_PROTECTION_TYPE) {
+            lesuo_hit = 1;
+            lesuo_rw = hit->protect_rw;
+        } else {
+            tamper_hit = 1;
+            tamper_rw = hit->protect_rw;
+        }
+    }
+
+    if (!tamper_hit && !lesuo_hit) {
+        return 0;
+    }
+
+    if (!have_process) {
+        have_process = 1;
+        memset(process, 0, sizeof(process));
+        if (!in_interrupt() && current->mm != NULL) {
+            if (get_process_executable_path(current, process,
+                                            sizeof(process) - 1) == -1) {
+                strncpy(process, CURRENT_COMM, sizeof(process) - 1);
+            }
+        } else {
+            strncpy(process, CURRENT_COMM, sizeof(process) - 1);
+        }
+    }
+
+    if (tamper_hit) {
+        nDeny += file_audit_kernel(TAMPER_PROTECTION_TYPE,
+                                   is_file_protect_need_wait(),
+                                   tamper_rw, FILE_RENAME, pid, process,
+                                   filepath, NULL, 1, 0);
+    }
+    if (lesuo_hit) {
+        nDeny += file_audit_kernel(LESOU_PROTECTION_TYPE,
+                                   is_expoit_need_wait(),
+                                   lesuo_rw, FILE_RENAME, pid, process,
+                                   filepath, NULL, 1, 0);
+    }
+
+    return nDeny;
+}
+
 #endif
 int file_audit_filepath(const int action, pid_t pid, /*const*/ char * filepath, const size_t len, int is_dir, int is_cut_kpathname)
 {
@@ -1281,6 +1401,20 @@ break_protect_2:
             case 0:
             default:
                 return 0;
+        }
+    }
+
+    /* 目录 rename：AC 只能匹配“规则路径是操作路径前缀”的情况，移动受保护
+     * 目录的祖先、以及带后缀规则的目录时会漏判。这里按规则根路径再补一次；
+     * 已在上面被拦截就直接跳过，避免同一次操作重复告警。
+     * 两个调用方传参顺序不一致（syscall 为 new,old；LSM 为 old,new），
+     * 所以两条路径都查：rename 覆盖非空目录本身会失败，祖先判断不会误伤。 */
+    if (is_dir && nDeny == 0) {
+        int dir_deny = file_audit_dir_rename(action, pid, filepath, len1);
+        nDeny += dir_deny;
+        if (dir_deny == 0 && filepathnew && len2 > 0 &&
+            !(len1 == len2 && strncmp(filepath, filepathnew, len1) == 0)) {
+            nDeny += file_audit_dir_rename(action, pid, filepathnew, len2);
         }
     }
 
