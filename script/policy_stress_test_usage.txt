@@ -1,0 +1,300 @@
+OSEC 策略压力测试脚本使用说明（v2）
+================================================================
+适用脚本：/exend/linuxagent_driver/script/policy_stress_test.sh
+日期：2026-12-03
+环境：Ubuntu 6.2.0-39-generic / osec_base 6.2.0-39-generic
+
+----------------------------------------------------------------
+一、脚本做什么
+----------------------------------------------------------------
+一条命令完成下面整条链路：
+
+  1. 停止 osec.service / agent_manager / 所有 MagicArmor_0；
+  2. 卸载 osec_base，确认引用计数为 0，避免后端 fallback 到 eBPF；
+  3. 备份 net_info.ini、dir_policy.db、process_policy.db（含 -wal/-shm）；
+  4. 生成测试策略写入 DB：
+       - 文件：测试目录（type=1, protect_rw=31, is_extend=1）
+       - 文件：精确文件（type=2, protect_rw=31, is_extend=0），用于祖先目录测试
+       - 进程：生成测试程序，md5 以黑名单（is_white=0）写入 process_policy
+  5. 强制离线：把 SERVER_IP/SERVERIPPORT 指向 127.0.0.1:1，
+     防止在线服务端策略覆盖测试策略；
+  6. 按 --modes 顺序启动后端：
+       driver 先测，再测 eBPF（如果内核支持）；
+  7. 每个后端启动后通过本地 gRPC ConfigService/UpdateConfig，
+     由 MagicArmor_0 自己写 defense_switch / 同步 eBPF maps，
+     然后跑 1 次 sanity probe，确认规则真的命中，再跑正式 workload；
+  8. 统计 ok / blocked / other / ns 和 alert.db 的匹配告警增量；
+  9. driver 阶段最后执行破坏性测试：
+       killall -9 MagicArmor_0，检查 osec_base 的 refcnt 是否回到 0；
+ 10. 输出 driver vs eBPF 性能对比；
+ 11. 清理：恢复 DB 和 net_info.ini，删除测试文件/程序，按原模式恢复后端。
+
+默认：driver + eBPF（eBPF 不支持会自动跳过），protect 模式，full 范围。
+
+----------------------------------------------------------------
+二、为什么之前“没有命中”
+----------------------------------------------------------------
+旧脚本 2026-12-03 14:07 的结果是 0 blocked / 0 alert，原因有三个：
+
+1. 在线覆盖
+   后端启动后立即从服务器拉策略，把刚写入 DB 的测试策略覆盖了。
+   → 本版测试期间强制离线，只使用 DB 里的测试策略。
+
+2. 实际跑在 eBPF fallback 上
+   旧脚本只 stop agent_manager，没有 stop osec.service；osec.service
+   会把 MagicArmor_0 重新拉起来。第二个实例 rmmod 失败（refcnt=1），
+   驱动加载失败并 fallback 到 eBPF，但报告里仍写 backend_mode=driver。
+   → 本版先 stop osec.service，确认模块卸载、refcnt=0 后再启动。
+
+3. defense_switch 没写 / root_pid 错
+   独立启动 MagicArmor_0 时，启动流程只加载 DB 策略，不会自动写
+   /proc/osec/defense_switch；旧脚本即使手写，也是从测试脚本进程写的，
+   内核里的 root_pid 变成测试脚本 pid，match_task_family() 会把脚本的
+   所有子进程当成“自己人”跳过，结果就是全部不命中。
+   → 本版通过 gRPC UpdateConfig 让 MagicArmor_0 进程写 defense_switch，
+     root_pid 才是 MagicArmor_0 的 pid。
+
+----------------------------------------------------------------
+三、前置条件
+----------------------------------------------------------------
+1. root 运行（脚本会停/起后端、rmmod、写 /opt/osec/db）。
+2. gcc、python3、md5sum、pgrep、systemctl。
+3. grpcurl 和 proto 目录（默认
+   /exend/rustprj/linux_agent_rust/crates/grpc_gateway/src/proto）。
+   没有 grpcurl 时，driver 阶段会退回 ds_set 辅助进程写 defense_switch，
+   但进程开关（netlink 0x702）不会生效；eBPF 阶段会跳过运行时同步。
+4. driver 模式需要 /opt/osec/osec_base.ko-$(uname -r)。
+5. eBPF 需要：内核 >=5.8、/sys/kernel/btf/vmlinux、BPF LSM
+   （/sys/kernel/security/lsm 含 bpf）、/sys/fs/bpf、/opt/osec/bpf/*.bpf.o。
+6. 建议在测试机执行；脚本会短暂停止防护。
+
+----------------------------------------------------------------
+四、参数
+----------------------------------------------------------------
+  --modes driver,ebpf   后端顺序，默认 driver,ebpf
+  --mode protect|monitor
+                        protect：命中后拦截（文件 EACCES，进程被拦/杀）
+                        monitor：只告警不拦截
+  --scope full|file|proc
+                        full：文件 + 进程；file：只测文件；proc：只测进程
+  --ops N               每个文件场景迭代次数，默认 2000
+  --proc-ops N          进程 fork/exec 次数，默认 500
+  --out FILE            报告路径
+  --skip-destructive    不执行 killall -9 / refcnt 检查
+  --keep                保留 /tmp/osec_stress.XXXXXX 临时目录
+  -h | --help
+
+可用环境变量：
+  NETINFO=/opt/osec/net_info.ini
+  DBDIR=/opt/osec/db
+  BACKEND_BIN=.../MagicArmor_0
+  BACKEND_CWD=/exend/rustprj/linux_agent_rust
+  PROTO_DIR=.../crates/grpc_gateway/src/proto
+  GRPC_ADDR=127.0.0.1:50051
+  RUN_USER=zebra            （不设置时取 SUDO_USER）
+
+----------------------------------------------------------------
+五、运行示例
+----------------------------------------------------------------
+1) 默认：driver -> eBPF，protect，full，2000 次
+   sudo ./script/policy_stress_test.sh
+
+2) 只测文件，driver + eBPF，20000 次（推荐性能对比）
+   sudo ./script/policy_stress_test.sh --scope file --ops 20000
+
+3) 只测 driver，不做破坏性测试
+   sudo ./script/policy_stress_test.sh --modes driver --skip-destructive
+
+4) 只做 driver 破坏性测试（小规模）
+   sudo ./script/policy_stress_test.sh --modes driver --ops 20 --proc-ops 2
+
+5) 监控模式
+   sudo ./script/policy_stress_test.sh --mode monitor --scope file --ops 5000
+
+6) 指定后端路径和报告
+   sudo BACKEND_BIN=/opt/osec/MagicArmor_0 \
+        ./script/policy_stress_test.sh --scope file --out /tmp/stress.txt
+
+建议先小规模冒烟：
+   sudo ./script/policy_stress_test.sh --scope file --ops 200
+确认 sanity PASS、blocked>0，再放大 ops。
+
+----------------------------------------------------------------
+六、脚本生成的策略
+----------------------------------------------------------------
+文件规则（dir_policy.db 的 dir_policy 表 id=1 JSON）：
+  - /tmp/osec_stress.XXXXXX/fs/protected
+    protect_rw=31, type=1, is_extend=1
+  - /tmp/osec_stress.XXXXXX/fs/deep/a/b/c/file.dat
+    protect_rw=31, type=2, is_extend=0
+
+  第一条保护整个测试目录；第二条用于“移动保护文件的祖先目录”测试：
+  移动 deep/a/b 时路径本身不含 file.dat，只有修复版驱动的祖先规则能拦住。
+
+进程策略：
+  insert into process_policy(hash,is_white) values('<测试程序md5>',0)
+  测试程序：/usr/local/bin/osec_stress_proc_<脚本pid>
+  测试程序会 sleep 50ms 再退出，给异步 kill 留时间。
+
+同时更新 policy_meta.version，便于按版本重载。
+
+----------------------------------------------------------------
+七、报告怎么读
+----------------------------------------------------------------
+报告包含：
+  original_mode / test modes / mode / scope / ops
+  driver_obj / ebpf_obj
+  config: startup(...) desired(...)
+  gRPC UpdateConfig => success
+  defense_enable=1
+  sanity#N file(create/rename/ancestor) proc(...) matched_alert=...
+  WORK create/rename/ancestor ok= blocked= other= ns=
+  PROC ok= blocked= other= ns=
+  alert: max_id before -> after, matched_new=...
+  driver vs eBPF 性能对比
+  命中统计
+  破坏性测试结果
+  cleanup 状态
+
+判定：
+  protect：blocked>0 表示命中；monitor：blocked 应为 0，看 matched_new。
+  sanity PASS 表示正式 workload 前已经确认策略命中。
+  ancestor 在 eBPF 下可能 miss（当前 .o 不含祖先规则），对比表会显示 N/A。
+  proc 在 driver lsm-hook 下可能 miss（没有 exec LSM 钩子）；
+  eBPF 阶段为了 harness 能运行，主动关闭了默认拒绝的进程保护。
+  因此 full 范围以文件命中作为 policy_hit 判定。
+
+----------------------------------------------------------------
+八、driver 破坏性测试
+----------------------------------------------------------------
+driver 阶段 workload 结束后执行：
+  killall -9 MagicArmor_0
+  等待进程退出
+  轮询 /sys/module/osec_base/refcnt
+  若 refcnt==0：PASS，并尝试 rmmod 确认
+  若 refcnt!=0：FAIL，打印持有 /proc/osec 或 /sys/osec fd 的进程、
+                lsmod、dmesg tail
+
+注意：
+  - kill -9 不会让 MagicArmor_0 执行清理逻辑，这是故意的；
+  - refcnt!=0 就说明驱动有引用泄漏，是“最近驱动修改要解决”的问题；
+  - FAIL 后脚本会跳过 eBPF 阶段（避免残留驱动规则叠加影响结果）；
+  - 如果 rmmod 仍然失败，cleanup 会报 WARN，原 driver 模式可能被 fallback。
+
+----------------------------------------------------------------
+八点五、专门的引用计数压力脚本 driver_refcount_stress.sh
+----------------------------------------------------------------
+如果目标就是“最大可能性把 osec_base 引用计数打出来”，用这个脚本，
+它复用了 policy_stress_test.sh 的策略/helper/启动/恢复逻辑，但每轮都重新
+启动 driver 后端并选择不同的 SIGKILL 时机：
+
+  sudo ./script/driver_refcount_stress.sh
+
+参数：
+  --reps N          重复次数，默认 10
+  --stage S         startup | init | ready | workload | mixed，默认 mixed
+                      startup  : 启动后随机 0..delay-max ms 就 kill
+                      init     : osec_base 刚加载就 kill（打断早期初始化/策略下发）
+                      ready    : 等 defense_switch 下发完成后 kill
+                      workload : 文件/exec/config churn 压力中随机 kill
+                      mixed    : startup -> init -> ready -> workload 轮换
+  --delay-max MS    kill 前随机延迟上限，默认 3000
+  --threads N       文件压力并发线程数，默认 4
+  --out FILE        报告路径
+  --keep            保留临时目录
+
+推荐组合（按“最大可能性”排序）：
+  1) 全阶段混合，长延迟，高并发：
+     sudo ./script/driver_refcount_stress.sh \
+       --reps 30 --stage mixed --delay-max 5000 --threads 16
+
+  2) 专打加载/初始化窗口：
+     sudo ./script/driver_refcount_stress.sh \
+       --stage init --reps 50 --delay-max 200
+
+  3) 专打“策略/告警/配置正在处理时”退出：
+     sudo ./script/driver_refcount_stress.sh \
+       --stage workload --reps 30 --delay-max 5000 --threads 16
+
+判定：
+  - 每轮 kill 后采样 0.2/0.5/1/2/5s 的 refcnt；
+  - 最终 refcnt==0 且 rmmod 成功 = PASS；
+  - 任一轮 refcnt!=0 或 rmmod 失败 = FAIL，脚本立即停止并打印 holders/lsmod/dmesg；
+  - 运行中 refcnt>0 是正常的（后端打开 /proc fd），只看 kill 后是否归零。
+
+本次实测（2026-12-03）：
+  - 12 轮 mixed（threads=8, delay-max=2000）：全部 PASS；
+  - 2 轮 init：全部 PASS；
+  - 典型时间线：kill 后 0.2~0.5s refcnt 可能为 1，1s 后回到 0，
+    说明是 hook/RCU 的短暂引用，不是泄漏。
+
+----------------------------------------------------------------
+九、清理与恢复
+----------------------------------------------------------------
+正常结束（包括 Ctrl-C / SIGTERM）触发 trap：
+  - stop osec.service / agent_manager / MagicArmor_0；
+  - 恢复 net_info.ini、dir_policy.db、process_policy.db；
+  - 删除 /usr/local/bin/osec_stress_proc_* 和 /tmp/osec_stress.*；
+  - 按原模式启动后端（原来 osec.service 活着就 start osec，
+    否则手动启动 BACKEND_BIN），再按需启动 agent_manager；
+  - 打印 restore: mode=... module=... backend=... refcnt=...
+
+如果进程被 kill -9，trap 不会执行，按上面报告里的 WORK 目录手工恢复：
+  sudo systemctl stop osec agent_manager
+  sudo pkill -9 -x MagicArmor_0
+  sudo cp <WORK>/backup/net_info.ini /opt/osec/net_info.ini
+  sudo rm -f /opt/osec/db/dir_policy.db* /opt/osec/db/process_policy.db*
+  sudo cp <WORK>/backup/dir_policy.db* /opt/osec/db/
+  sudo cp <WORK>/backup/process_policy.db* /opt/osec/db/
+  sudo rm -f /usr/local/bin/osec_stress_proc_*
+
+----------------------------------------------------------------
+十、已知限制
+----------------------------------------------------------------
+1. driver lsm-hook 模式没有 exec LSM 钩子，进程黑名单只能异步 kill；
+   瞬时进程可能在 kill 前退出，所以 PROC 经常显示 0 blocked。
+   这不是文件策略问题；要测进程拦截请在支持 exec hook 的内核/构建上做。
+2. eBPF 当前 .o 可能不包含祖先目录规则（a3220b6/255e189 之前），
+   eBPF 的 ancestor 会显示 ok>0 / blocked=0，对比表标 N/A。
+3. eBPF 进程保护是默认拒绝，会拦截 runuser/seq/cp 等未知进程；
+   本脚本在 eBPF 阶段关闭进程保护，只比较文件性能。
+   --modes ebpf --scope proc 会被直接 SKIP。
+4. 测试期间强制离线，测不到服务端在线覆盖策略的场景。
+5. 脚本不测试勒索、自保、外设；需要时另加策略和 workload。
+6. 报告默认 .txt；受限环境会自动退 .log。
+
+----------------------------------------------------------------
+十一、常用排查命令
+----------------------------------------------------------------
+当前模式：
+  grep -A1 '^\[BACKEND\]' /opt/osec/net_info.ini
+
+后端/模块/引用计数：
+  pgrep -a -x MagicArmor_0
+  lsmod | grep osec_base
+  cat /sys/module/osec_base/refcnt
+  ls -d /proc/osec
+
+显示内核规则（需要 show proc 开关，日期是“今天+1”的拼接值）：
+  echo "show 2026124 1" > /proc/osec/self
+  cat /proc/osec/dpi/rules
+  cat /proc/osec/process_dpi/rules
+  cat /proc/osec/md5_rt
+  echo "show 2026124 0" > /proc/osec/self
+
+gRPC 看配置：
+  grpcurl -plaintext -import-path <PROTO_DIR> \
+    -proto common.proto -proto config.proto -d '{}' \
+    127.0.0.1:50051 config.ConfigService/GetConfig
+
+看后端日志：
+  tail -200 /opt/osec/log/backend.log
+
+手工查告警增量：
+  python3 - <<'PY'
+  import sqlite3
+  con=sqlite3.connect('file:/opt/osec/db/alert.db?mode=ro',uri=True,timeout=3)
+  print(con.execute('select count(*) from alert_log').fetchone()[0])
+  PY
+
+================================================================
