@@ -52,6 +52,7 @@ endif
 LSM_VERSIONS = \
 6.6.0-32.7.v2505.ky11.x86_64 \
 6.6.0-145.0.2.143.oe2403sp2.x86_64  \
+6.2.0-39-generic \
 5.15.0-164-generic \
 5.15.0-139-generic 
 
