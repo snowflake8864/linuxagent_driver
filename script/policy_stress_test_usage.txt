@@ -229,6 +229,28 @@ driver 阶段 workload 结束后执行：
     说明是 hook/RCU 的短暂引用，不是泄漏。
 
 ----------------------------------------------------------------
+八点六、策略删除回归 policy_delete_regression.sh
+----------------------------------------------------------------
+用途：验证删除目录保护策略后，create/rename/祖先目录 rename 不再被拦截；
+      重点覆盖 e9c7164 的 rule.root 反向包含检查不会因删除而残留。
+
+用法：
+  sudo ./script/policy_delete_regression.sh --cycles 3
+
+每轮流程：
+  1. 加载测试策略，确认 create/rename/ancestor 都 blocked>0；
+  2. 通过本地 gRPC DirPolicyService/UpdateDirPolicy 下发空规则，
+     走 commit_dir_policy -> set_protect_dir([]) -> clear/rebuild；
+     此时 osec_base 保持加载，不清零内核状态；
+  3. 确认 create/rename/ancestor 全部 blocked=0（已放行）；
+  4. 重写 dir_policy + 重启后端重新下发，确认再次 blocked>0。
+
+判定：
+  - 删除后仍有任一 blocked>0 = FAIL，说明旧 rule/root 残留；
+  - 重新下发后未恢复拦截 = FAIL；
+  - 全部轮次通过 = PASS。
+
+----------------------------------------------------------------
 九、清理与恢复
 ----------------------------------------------------------------
 正常结束（包括 Ctrl-C / SIGTERM）触发 trap：

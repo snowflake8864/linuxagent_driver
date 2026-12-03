@@ -998,6 +998,13 @@ restore_env() {
     if [ "$WAS_AGENT" -eq 1 ]; then
         systemctl start agent_manager.service >/dev/null 2>&1 || log "WARN: 启动 agent_manager.service 失败"
     fi
+    # 测试脚本会停掉后端；如果原环境没有 osec.service、agent_manager 也不会拉起后端，
+    # 这里兜底启动一个，避免测试结束后机器处于无防护状态。
+    if [ "$WAS_OSEC" -eq 0 ] && [ -z "$(backend_live_pid)" ]; then
+        log "WARN: 清理后没有 MagicArmor_0，补启动一个后端"
+        ( cd "$BACKEND_CWD" && exec setsid "$BACKEND_BIN" >>"$WORK/restore_backend.out" 2>&1 < /dev/null ) &
+        sleep 2
+    fi
     sleep 2
     if module_loaded && [ "$(module_refcnt)" != "0" ] && [ -z "$(backend_live_pid)" ]; then
         log "WARN: osec_base 仍在内核中且 refcnt=$(module_refcnt)，且没有存活的 MagicArmor_0，原 driver 模式可能被 fallback"
