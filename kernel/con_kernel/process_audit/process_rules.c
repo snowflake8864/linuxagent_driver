@@ -7,6 +7,8 @@
 #include <linux/path.h>
 #include <linux/stat.h>
 #include <linux/jiffies.h>
+#include <linux/atomic.h>
+#include <linux/delay.h>
 #include "core/kvd_memcache.h"
 #include "core/gnkernel.h"
 #include "gnHead.h"
@@ -22,6 +24,10 @@ static rwlock_t hash_lock;
 // 内存池
 #define PROCESS_AUDIT_INFO_POOL_SIZE 1024
 static struct kmem_cache *process_audit_info_pool;
+/* 当前 cache 中尚未归还的对象数；退出时必须排空后才能 destroy */
+static atomic_t process_audit_live_objects = ATOMIC_INIT(0);
+/* 退出开始后禁止新的 get/add，避免与卸载并发 */
+static bool process_audit_exiting;
 
 // 哈希函数
 static unsigned long _full_name_hash(const char *name)
@@ -70,11 +76,12 @@ static inline void process_audit_info_get(struct process_audit_info *info)
 }
 
 // 减少引用计数并释放
-static void process_audit_info_put(struct process_audit_info *info)
+void process_audit_info_put(struct process_audit_info *info)
 {
     if (atomic_dec_and_test(&info->refcount)) {
         //LOG_INFO("free process audit node del %s -> %*phN, timestamp:%lu,rule_mode:%d\n", info->path, 16, info->md5, info->timestamp, info->rule_mode);
         kvd_mem_cache_free(process_audit_info_pool, info);
+        atomic_dec(&process_audit_live_objects);
     }
 }
 
@@ -85,10 +92,18 @@ int add_or_update_audit_process_info(const char *path, const uint8_t *md5, uint8
     struct process_audit_info *info;
     int bucket = key & (HASH_SIZE - 1); // 手动计算桶索引
     bool found = false;
+    struct hlist_node *node;
+
+    if (READ_ONCE(process_audit_exiting)) {
+        return -EAGAIN;
+    }
 
     write_lock(&hash_lock);
+    if (READ_ONCE(process_audit_exiting)) {
+        write_unlock(&hash_lock);
+        return -EAGAIN;
+    }
     // 较旧内核，使用 hlist_for_each 手动访问
-    struct hlist_node *node;
     hlist_for_each(node, &process_hash[bucket]) {
         info = hlist_entry(node, struct process_audit_info, hnode);
         if (strcmp(info->path, path) == 0) {
@@ -120,6 +135,7 @@ int add_or_update_audit_process_info(const char *path, const uint8_t *md5, uint8
         info->process_black_white_last_update_timestamp = process_black_white_last_update_timestamp;
         info->is_access_interval_gt_5s = 0;
         atomic_set(&info->refcount, 1);
+        atomic_inc(&process_audit_live_objects);
         hlist_add_head(&info->hnode, &process_hash[bucket]);
     }
     write_unlock(&hash_lock);
@@ -133,8 +149,16 @@ struct process_audit_info *get_process_audit_info(const char *path)
     struct process_audit_info *info;
     int bucket = key & (HASH_SIZE - 1);
 
+    if (READ_ONCE(process_audit_exiting)) {
+        return NULL;
+    }
+
     read_lock(&hash_lock);
     struct hlist_node *node;
+    if (READ_ONCE(process_audit_exiting)) {
+        read_unlock(&hash_lock);
+        return NULL;
+    }
     hlist_for_each(node, &process_hash[bucket]) {
         info = hlist_entry(node, struct process_audit_info, hnode);
         if (strcmp(info->path, path) == 0) {
@@ -340,6 +364,8 @@ int process_audit_init(struct proc_dir_entry *proc_parent)
 {
     int i;
 
+    WRITE_ONCE(process_audit_exiting, false);
+    atomic_set(&process_audit_live_objects, 0);
     rwlock_init(&hash_lock);
     // 初始化哈希表
     for (i = 0; i < HASH_SIZE; i++)
@@ -359,11 +385,33 @@ int process_audit_init(struct proc_dir_entry *proc_parent)
 // 模块退出
 void process_audit_exit(struct proc_dir_entry *proc_parent)
 {
+    int i;
+    int live;
+
+    /* 先禁止新的 get/add，再删除 hash 里的对象。
+     * 外部调用方持有的引用会在 put 时把 live 降到 0。 */
+    WRITE_ONCE(process_audit_exiting, true);
     delete_all_process_audit_info();
-    if (process_audit_info_pool) {
+
+    for (i = 0; i < 500; i++) {
+        live = atomic_read(&process_audit_live_objects);
+        if (live == 0) {
+            break;
+        }
+        msleep(10);
+    }
+
+    live = atomic_read(&process_audit_live_objects);
+    if (live != 0) {
+        /* cache 还有对象时绝对不能 destroy：kmem_cache_destroy 会把 cache
+         * 标记为 dead，后续 free 或下一次 kmem_cache_create 会踩坏 slab。 */
+        LOG_ERROR("process_audit_exit: %d objects still alive after 5s, "
+                  "skip cache destroy to avoid slab corruption\n", live);
+    } else if (process_audit_info_pool) {
         kvd_mem_cache_destroy(process_audit_info_pool);
         process_audit_info_pool = NULL;
     }
+
     var_proc_remove("process_rt", proc_parent);
     LOG_INFO("Process audit module unloaded\n");
 }

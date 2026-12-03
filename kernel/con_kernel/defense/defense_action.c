@@ -1333,14 +1333,16 @@ lesuo_continue:
 
                     }
                     if (result.tpnc[i] > 0) {
-                        struct process_audit_info * a_rule =  get_process_audit_info(current_process_path); 
+                        struct process_audit_info *a_rule = get_process_audit_info(current_process_path);
+                        int trusted;
                         if (unlikely(a_rule == NULL)) {
                             break;
                             //return nDeny;
                         }
-                        if(find_true_process(a_rule->md5, result.tpnc[i], 88)) {
+                        trusted = find_true_process(a_rule->md5, result.tpnc[i], 88);
+                        process_audit_info_put(a_rule);
+                        if (trusted) {
                             //LOG_INFO("%s[%*phN] hit true process\n", current_process_path, 16, a_rule->md5);
-                            //return nDeny;
                             break;
                         }
                     }
@@ -1377,14 +1379,16 @@ break_protect_2:
                         }
                     }
                     if (result.tpnc[i] > 0) {
-                        struct process_audit_info * a_rule =  get_process_audit_info(current_process_path); 
+                        struct process_audit_info *a_rule = get_process_audit_info(current_process_path);
+                        int trusted;
                         if (unlikely(a_rule == NULL)) {
                             break;
                             //return nDeny;
                         }
-                        if(find_true_process(a_rule->md5, result.tpnc[i], 88)) {
-                           // LOG_INFO("%s[%*phN] hit true process\n", current_process_path, 16, a_rule->md5);
-                            //return nDeny;
+                        trusted = find_true_process(a_rule->md5, result.tpnc[i], 88);
+                        process_audit_info_put(a_rule);
+                        if (trusted) {
+                            // LOG_INFO("%s[%*phN] hit true process\n", current_process_path, 16, a_rule->md5);
                             break;
                         }
                     }
