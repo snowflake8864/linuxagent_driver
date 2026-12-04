@@ -1,0 +1,242 @@
+OSEC 内核 headers / 源码打包说明
+================================================================
+
+结论
+----------------------------------------------------------------
+是打包方式的问题：用 zip -r 打包 5.15 的 kernel build tree，把
+头文件内容弄坏了。不是驱动代码、不是 GCC 13、也不是 5.15 本身。
+
+换成干净的 headers 后，ubuntu24.04 容器里的 GCC 13.3 也能正常编译：
+  [build_one] OK 5.15.0-181-generic -> output/osec_base.ko-5.15.0-181-generic
+
+为什么 zip -r 会坏
+----------------------------------------------------------------
+1) zip -r 默认“跟随 symlink”，不保存链接本身
+   Ubuntu 的 linux-headers-<ver>-generic 不是自包含目录，它大量使用
+   相对 symlink 指向 linux-headers-<ver>（common 包）。例如：
+     linux-headers-5.15.0-181-generic/include/...
+       -> ../linux-headers-5.15.0-181/include/...
+   只打包 -generic、或者解压后目录层级变了，链接就会指向不存在或
+   错误的文件，读到的内容就是别的文件。
+
+2) zip 默认不支持 > 4GB（需要 -fz / zip64）
+   kernel build tree 加上生成文件很容易超过 4GB。普通 zip -r 超过
+   4GB 后归档偏移会错，解压时文件内容互相串。
+
+   你看到的典型现象：
+     net_tstamp.h   里是 #NO_APP / .LVU... 汇编
+     tcp_states.h   里是 $(wildcard include/config/...) Makefile 片段
+     neighbour.h    是随机二进制
+     version.h      是二进制乱码
+
+3) zip 不保留权限、owner、硬链接；内核 build 依赖这些属性。
+
+正确打包方式
+----------------------------------------------------------------
+【最推荐】直接在构建机安装 headers：
+
+  sudo apt-get install linux-headers-5.15.0-181-generic
+
+它会自动装：
+  linux-headers-5.15.0-181          （common）
+  linux-headers-5.15.0-181-generic  （generic）
+
+如果 apt 被 wwlocal 等依赖挡住，可以只下载这两个 deb：
+
+  mkdir -p /tmp/hdr181 && cd /tmp/hdr181
+  apt-get download linux-headers-5.15.0-181 \
+                   linux-headers-5.15.0-181-generic
+  sudo dpkg -i linux-headers-5.15.0-181_*.deb \
+               linux-headers-5.15.0-181-generic_*.deb
+
+【从已有机器拷贝】用 tar 保留 symlink（推荐）：
+
+  # 源机器
+  tar -C /usr/src -czpf /tmp/linux-headers-5.15.0-181.tar.gz \
+      linux-headers-5.15.0-181 \
+      linux-headers-5.15.0-181-generic
+
+  # scp 到目标机后
+  mkdir -p /path/5.15.0-181-generic/headers
+  tar -C /path/5.15.0-181-generic/headers -xzpf /tmp/linux-headers-5.15.0-181.tar.gz
+
+  # 保持 common 和 generic 为兄弟目录，然后建 build 软链
+  cd /path/5.15.0-181-generic
+  ln -s headers/linux-headers-5.15.0-181-generic build
+
+  # 最终结构：
+  #   5.15.0-181-generic/
+  #     build -> headers/linux-headers-5.15.0-181-generic
+  #     headers/linux-headers-5.15.0-181
+  #     headers/linux-headers-5.15.0-181-generic
+
+  注意：只拷 -generic 不行，必须把 common 包一起拷，并且保持兄弟目录
+  关系，否则 -generic 里的相对 symlink 解析不到 common 的头文件。
+
+【rsync】也可以：
+
+  rsync -aHAX /usr/src/linux-headers-5.15.0-181/ \
+    /path/5.15.0-181-generic/headers/linux-headers-5.15.0-181/
+  rsync -aHAX /usr/src/linux-headers-5.15.0-181-generic/ \
+    /path/5.15.0-181-generic/headers/linux-headers-5.15.0-181-generic/
+
+【如果非要用 zip】必须加 -y 和 -fz：
+
+  zip -r -y -fz linux-headers-5.15.0-181.zip \
+      linux-headers-5.15.0-181 \
+      linux-headers-5.15.0-181-generic
+
+  # 解压前先验证归档
+  unzip -t linux-headers-5.15.0-181.zip
+
+  -y  保存 symlink，不跟随
+  -fz 启用 zip64，支持 >4GB
+
+  但仍然优先推荐 tar/rsync。
+
+验证打包是否正常
+----------------------------------------------------------------
+  # 头文件内容应该是 SPDX 注释，不是 #NO_APP
+  head -3 /path/5.15.0-181-generic/build/include/uapi/linux/net_tstamp.h
+  # 期望：
+  # /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+
+  # 检查 symlink 是否存在
+  find /path/5.15.0-181-generic/headers -type l | head
+
+  # 解析后的真实路径应该落在 common 包里
+  readlink -f /path/5.15.0-181-generic/build/include/uapi/linux/net_tstamp.h
+
+  # zip 用户额外检查
+  unzip -t linux-headers-5.15.0-181.zip | tail
+
+编译验证
+----------------------------------------------------------------
+  cd /root/code/linuxagent_driver/kernel/con_kernel
+  CC=gcc bash build_one.sh 5.15.0-181-generic \
+    /root/code/code/linux/kernel/5.15.0-181-generic/build
+
+本次实际结果
+----------------------------------------------------------------
+  - 本地 5.15.0-181-generic/build 指向
+      headers/linux-headers-5.15.0-181-generic
+  - common 包在
+      headers/linux-headers-5.15.0-181
+  - ubuntu24.04 容器 + GCC 13.3 编译成功
+  - 产物：
+      output/osec_base.ko-5.15.0-181-generic
+  - vermagic：
+      vermagic=5.15.0-181-generic SMP mod_unload modversions
+
+一句话
+----------------------------------------------------------------
+内核 headers / build tree 不要用普通 zip -r；用 apt 安装，或者用
+tar / rsync 保留 symlink 和目录关系。打包时 common 和 generic 两个
+包必须一起拷。
+
+
+================================================================
+附：一键打包脚本 script/pack_kernel_headers.sh
+================================================================
+在目标 Linux 上执行（root）：
+
+  sudo ./pack_kernel_headers.sh                          # 打包当前内核 uname -r
+  sudo ./pack_kernel_headers.sh -V 5.15.0-181-generic     # 指定版本
+  sudo ./pack_kernel_headers.sh -V 4.9.0-8-amd64 \
+       -s /root/code/code/linux/kernel/4.9.0-8-amd64       # 指定已有目录
+  sudo ./pack_kernel_headers.sh --format both --verify-build
+  sudo ./pack_kernel_headers.sh --download               # 本地没有就 apt 下载
+
+产物：linux-headers-<ver>.zip，解压后是
+  <ver>/build -> headers/linux-headers-<ver>-generic
+  <ver>/headers/linux-headers-<ver>(-common)
+  <ver>/headers/linux-headers-<ver>-generic
+
+目标机使用：
+  unzip -q linux-headers-<ver>.zip -d /root/code/code/linux/kernel/
+  cd <repo>/kernel/con_kernel
+  CC=gcc-11 bash build_one.sh <ver> /root/code/code/linux/kernel/<ver>/build
+
+脚本做的事：
+  1. 自动识别三种 headers 形态：
+     pair  : Ubuntu/Debian 5.x+，common + generic 兄弟目录（相对 symlink）
+     stub  : 老 Debian（4.x/3.x），build/Makefile 是硬编码 /usr/src 的壳
+     self  : RHEL/CentOS 的 /usr/src/kernels/<ver> 自包含树
+  2. zip -r -y -fz：保留 symlink + 支持 >4GB
+  3. 排除编译残留：*.o *.ko *.cmd *.mod(.*) *.su *.gcno 及编辑器备份
+     （Module.symvers、.config、include/generated/*.h 都会保留）
+  4. 打包后自动解压回读校验：
+     - unzip -t 完整性
+     - symlink 数量与源一致
+     - 头文件内容不是 #NO_APP / 二进制
+     - --verify-build 时执行 make kernelrelease
+  5. 打印目标机的编译命令
+
+================================================================
+附：老 Debian（如 4.9.0-8-amd64）为什么拷过去编不了
+================================================================
+老 Debian 的 linux-headers 拆成两个包：
+  linux-headers-4.9.0-8-common      （common/source 树）
+  linux-headers-4.9.0-8-amd64       （arch/build 树）
+
+其中 build/Makefile 只有 240 字节左右，内容类似：
+
+  MAKEARGS := -C /usr/src/linux-headers-4.9.0-8-common \
+              O=/usr/src/linux-headers-4.9.0-8-amd64
+  all:
+      @$(MAKE) $(MAKEARGS) $(cmd)
+
+也就是说它把 /usr/src 下的绝对路径烧死在 Makefile 里。只把目录拷到
+/root/code/code/linux/kernel/4.9.0-8-amd64 下，make 就会报：
+
+  make[2]: *** /usr/src/linux-headers-4.9.0-8-common: No such file or directory
+
+注意包名是 4.9.0-8-common（不含 -amd64），而项目 Makefile 默认建的是
+/usr/src/linux-headers-4.9.0-8-amd64-common，名字对不上，所以还是找不到。
+
+两种解决办法：
+
+A) 保留 Debian 原路径（最简单，但需要 root 且污染 /usr/src）
+   sudo mkdir -p /usr/src
+   sudo ln -sfn /root/code/code/linux/kernel/4.9.0-8-amd64/source \
+                /usr/src/linux-headers-4.9.0-8-common
+   sudo ln -sfn /root/code/code/linux/kernel/4.9.0-8-amd64/build \
+                /usr/src/linux-headers-4.9.0-8-amd64
+   # build/Makefile 里的 O= 指向 /usr/src/linux-headers-4.9.0-8-amd64，
+   # 所以这两个软链必须都存在，且名字与 Makefile 里完全一致。
+
+B) 打包时改写为相对路径（推荐，解压到哪都能编）
+   pack_kernel_headers.sh 检测到 stub 后会把 Makefile 改成：
+
+     MAKEARGS := -C $(CURDIR)/../linux-headers-4.9.0-8-common O=$(CURDIR)
+
+   并把 common 和 arch 两棵树都放进 zip，保持兄弟关系：
+
+     4.9.0-8-amd64/
+       build -> headers/linux-headers-4.9.0-8-amd64
+       headers/linux-headers-4.9.0-8-common
+       headers/linux-headers-4.9.0-8-amd64
+
+   解压后不需要 /usr/src 任何软链，直接：
+     make KPATH=/root/code/code/linux/kernel/4.9.0-8-amd64/build
+
+实测：
+  4.9.0-8-amd64：zip 22M，无 .o/.ko，make kernelrelease => 4.9.144；
+                 在容器里 build_one.sh 编译出 osec_base.ko-4.9.0-8-amd64，
+                 vermagic=4.9.0-8-amd64 SMP mod_unload modversions
+  5.15.0-181-generic：zip 6.4M~31M（排除了 195 个残留 .o/.cmd），
+                 make kernelrelease => 5.15.199；解压后在 ubuntu24.04 +
+                 gcc-11 下编译成功，vermagic=5.15.0-181-generic ...
+
+老 Debian 上怎么获取 headers（无外网时先用 apt 下载 deb）：
+  apt-get install linux-headers-$(uname -r)
+  # 或离线：
+  apt-get download linux-headers-4.9.0-8-common linux-headers-4.9.0-8-amd64
+  sudo dpkg -i linux-headers-4.9.0-8-common_*.deb linux-headers-4.9.0-8-amd64_*.deb
+  # 也可以直接：
+  sudo ./pack_kernel_headers.sh --download -V $(uname -r)
+
+判断当前 headers 属于哪种形态：
+  head -5 /usr/src/linux-headers-$(uname -r)/build/Makefile
+  含 MAKEARGS := -C /usr/src/...   -> stub（老 Debian）
+  是正常内核 Makefile（VERSION = ...） -> 新式，按 pair/self 处理
