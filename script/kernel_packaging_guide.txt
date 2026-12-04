@@ -277,7 +277,24 @@ B) 打包时改写为相对路径（推荐，解压到哪都能编）
   4.9.0-13-amd64  --fetch debian     18M  kernelrelease 4.9.228
   5.15.0-181-generic --fetch ubuntu:jammy  31M  kernelrelease 5.15.199
 
+跨架构（默认 x86_64/amd64）：
+  用 -a|--arch 指定目标架构，版本名里带 -arm64/-amd64 等后缀时会自动识别。
+
+    sudo ./pack_kernel_headers.sh --fetch ubuntu:jammy --arch aarch64 \
+         -V 5.15.0-181-generic -o /tmp/hdr-arm64.zip
+    sudo ./pack_kernel_headers.sh --fetch snapshot --arch aarch64 \
+         -V 5.10.0-21-arm64 -o /tmp/hdr-arm64.zip
+
+  别名自动归一：aarch64 -> arm64，loongarch64 -> loong64，
+                x86_64 -> amd64，i686 -> i386，armv7l -> armhf。
+  Ubuntu 非 amd64/i386 的包在 ports.ubuntu.com/ubuntu-ports，
+  脚本会自动切换仓库，不需要手工改地址。
+  实测：5.15.0-181-generic --arch aarch64 从 jammy-updates 取到 arm64 包（31M）；
+        5.10.0-21-arm64 从 snapshot 取包（20M，kernelrelease 5.10.162）。
+
 限制：
+  - loong64 等 Debian ports 架构不在主 archive/snapshot 里，脚本会明确报错；
+    这类包要从 debian-ports 或目标机拷，再用 -s 指向本地目录打包。
   - snapshot.debian.org / archive.debian.org / archive.ubuntu.com 需要能出网；
   - Ubuntu 的 pool 目录不允许列目录（403），所以走 dists/<suite>/Packages.gz，
     必须知道 suite（jammy/noble/focal...），不指定时取本机 VERSION_CODENAME；

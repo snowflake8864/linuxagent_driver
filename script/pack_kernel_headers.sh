@@ -24,6 +24,9 @@
 #
 # 参数：
 #   -V|--version VER   内核版本，默认 uname -r
+#   -a|--arch ARCH     目标架构，默认 x86_64(amd64)；版本名带 -arm64 等后缀时自动识别；别名：
+#                        aarch64->arm64  loongarch64/loong64->loong64
+#                        x86_64->amd64   i686->i386  armv7l->armhf 等
 #   -s|--srcdir DIR    头文件所在目录，默认 /usr/src
 #                      可以是 /usr/src；<ver> 目录本身；或含 build/、source/ 的目录
 #   -o|--out FILE      输出文件，默认 ./linux-headers-<ver>.zip
@@ -57,6 +60,7 @@
 set -u
 
 VERSION=""
+ARCH_OPT=""
 SRCDIR="/usr/src"
 OUT=""
 FORMAT="zip"
@@ -66,7 +70,7 @@ KEEP=0
 WORK=""
 STAGE=""
 
-usage() { sed -n '2,56p' "$0"; }
+usage() { sed -n '2,59p' "$0"; }
 
 list_suites() {
     cat <<'EOF'
@@ -81,6 +85,11 @@ list_suites() {
     8 jessie   9 stretch   10 buster   11 bullseye   12 bookworm   13 trixie
 
 记不住也可以直接查本机：cat /etc/os-release | grep VERSION_CODENAME
+
+默认目标架构是 x86_64（仓库名 amd64）。跨架构取包加 --arch（别名自动转换）：
+  --arch aarch64      -> arm64（Ubuntu 走 ports.ubuntu.com）
+  --arch loongarch64  -> loong64
+  --arch x86_64       -> amd64
 EOF
 }
 
@@ -101,6 +110,7 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             -V|--version) VERSION="$2"; shift 2;;
+            -a|--arch)    ARCH_OPT="$2"; shift 2;;
             -s|--srcdir)  SRCDIR="$2"; shift 2;;
             -o|--out)     OUT="$2"; shift 2;;
             -f|--format)  FORMAT="$2"; shift 2;;
@@ -130,7 +140,9 @@ stub_info() {
     c="$(sed -n 's/.*-C[[:space:]]*\(\/usr\/src\/[^[:space:]]*\).*/\1/p' "$mf" | head -n1)"
     a="$(sed -n 's/.*[[:space:]]O=\(\/usr\/src\/[^[:space:]]*\).*/\1/p' "$mf" | head -n1)"
     if [ -z "$c" ]; then
+        # 新一点 Debian stub 用 include /usr/src/linux-headers-xxx-common/Makefile
         c="$(sed -n 's|^[[:space:]]*include[[:space:]]*\(/usr/src/[^[:space:]]*\).*|\1|p' "$mf" | head -n1)"
+        c="${c%/Makefile}"
     fi
     [ -n "$a" ] || a="$c"
     printf '%s|%s\n' "$c" "$a"
@@ -321,29 +333,63 @@ resolve_sources() {
 # ---------------------------------------------------------------------------
 FETCH=""
 
+# 把常见架构写法（含内核/工具链别名）归一成 Debian/Ubuntu 仓库里的架构名
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64)              echo amd64 ;;
+        aarch64|arm64)             echo arm64 ;;
+        loongarch64|loong64)       echo loong64 ;;
+        i386|i686|x86)             echo i386 ;;
+        armv7l|armhf|armv7hl)      echo armhf ;;
+        ppc64le|powerpc64le)       echo ppc64el ;;
+        s390x)                     echo s390x ;;
+        riscv64)                   echo riscv64 ;;
+        mips64el|mipsel|mips)      echo "$1" ;;
+        *)                         echo "$1" ;;
+    esac
+}
+
 fetch_arch() {
     local v="$1"
+    if [ -n "$ARCH_OPT" ]; then
+        normalize_arch "$ARCH_OPT"
+        return
+    fi
     case "$v" in
-        *-amd64)   echo amd64; return;;
-        *-arm64)   echo arm64; return;;
-        *-i386)    echo i386; return;;
-        *-armhf)   echo armhf; return;;
-        *-ppc64el) echo ppc64el; return;;
-        *-s390x)   echo s390x; return;;
+        *-amd64|*-x86_64)      echo amd64; return;;
+        *-arm64|*-aarch64)     echo arm64; return;;
+        *-loong64|*-loongarch64) echo loong64; return;;
+        *-i386|*-i686)         echo i386; return;;
+        *-armhf)               echo armhf; return;;
+        *-ppc64el)             echo ppc64el; return;;
+        *-s390x)               echo s390x; return;;
+        *-riscv64)             echo riscv64; return;;
     esac
-    dpkg --print-architecture 2>/dev/null || uname -m
+    # 默认目标架构是 x86_64（仓库名 amd64）；其它架构请用 --arch 指定
+    echo amd64
 }
 
 fetch_base() {
     local v="$1"
     case "$v" in
         *-generic) echo "${v%-generic}";;
-        *-amd64|*-arm64|*-i386|*-armhf|*-ppc64el|*-s390x) echo "${v%-*}";;
+        *-amd64|*-x86_64|*-arm64|*-aarch64|*-loong64|*-loongarch64|*-i386|*-i686|*-armhf|*-ppc64el|*-s390x|*-riscv64) echo "${v%-*}";;
         *) echo "$v";;
     esac
 }
 
-fetch_get() { curl -fsSL --max-time 300 -o "$2" "$1"; }
+fetch_get() {
+    local url="$1" out="$2" i
+    for i in 1 2 3; do
+        # snapshot.debian.org 偶尔会 HTTP/2 流错误，强制 HTTP/1.1 并重试
+        if curl -fsSL --http1.1 --max-time 300 -o "$out" "$url"; then
+            return 0
+        fi
+        rm -f "$out"
+        sleep 1
+    done
+    return 1
+}
 
 fetch_one_deb() {
     local url="$1" name="$2"
@@ -356,7 +402,7 @@ kbuild_pkg() { printf 'linux-kbuild-%s\n' "$(printf '%s' "$1" | cut -d. -f1,2)";
 
 # snapshot.debian.org：按二进制包名 + 版本 + 架构取文件 hash
 fetch_snapshot() {
-    local v="$1" base="$2" arch="$3" pkg ver vers row hash hint=""
+    local v="$1" base="$2" arch="$3" pkg ver vers row hash hint="" got_arch=0
     for pkg in "linux-headers-$base-common" "linux-headers-$v" "$(kbuild_pkg "$base")"; do
         vers="$(curl -fsSL --max-time 60 "https://snapshot.debian.org/mr/binary/$pkg/" 2>/dev/null \
                | grep -o '"binary_version":"[^"]*"' | cut -d'"' -f4)"
@@ -380,7 +426,10 @@ fetch_snapshot() {
             continue
         fi
         fetch_one_deb "https://snapshot.debian.org/file/$hash" "${pkg}_${ver}.deb" || return 1
+        [ "$pkg" = "linux-headers-$v" ] && got_arch=1
     done
+    [ "$got_arch" -eq 1 ] || { warn "snapshot 没有 $v 的 $arch 架构包"; return 1; }
+    return 0
 }
 
 # archive.debian.org 的 pool 目录列表
@@ -418,9 +467,15 @@ fetch_ubuntu() {
     fi
     [ -n "$suite" ] || die "--fetch ubuntu 需要指定 suite，例如 --fetch ubuntu:jammy"
 
-    local s host pkg fn ok
+    local s host pkg fn ok hosts
+    if [ "$arch" = "amd64" ] || [ "$arch" = "i386" ]; then
+        hosts=("http://archive.ubuntu.com/ubuntu" "http://old-releases.ubuntu.com/ubuntu")
+    else
+        # arm64 / loong64 / riscv64 / ppc64el / s390x 都在 ubuntu-ports
+        hosts=("http://ports.ubuntu.com/ubuntu-ports" "http://old-releases.ubuntu.com/ubuntu-ports")
+    fi
     for s in "$suite" "$suite-updates" "$suite-security"; do
-        for host in "http://archive.ubuntu.com/ubuntu" "http://old-releases.ubuntu.com/ubuntu"; do
+        for host in "${hosts[@]}"; do
             curl -fsSL --max-time 300 -o "$WORK/Packages.gz" \
                 "$host/dists/$s/main/binary-$arch/Packages.gz" 2>/dev/null || continue
             ok=1
@@ -454,7 +509,8 @@ fetch_headers() {
     log "fetch          : $spec (arch=$arch base=$base)"
 
     case "$spec" in
-        snapshot)  fetch_snapshot "$v" "$base" "$arch" || die "snapshot 下载失败";;
+        snapshot)  fetch_snapshot "$v" "$base" "$arch" || \
+                   die "snapshot 没有 $v ($arch) 的 headers；loong64 等架构需从 debian-ports 或目标机拷";;
         debian)    fetch_debian_pool "$v" "$base" "$arch" || \
                    die "archive.debian.org 没有 $v；历史版本请用 --fetch snapshot";;
         ubuntu*)   fetch_ubuntu "$spec" "$v" "$base" "$arch" || die "Ubuntu 源里找不到 $v";;
@@ -742,6 +798,8 @@ main() {
 
     local layout mode
     layout="$(resolve_sources "$v" "$SRCDIR")"
+    # resolve_sources 在命令替换子 shell 里 die 只会退出子 shell，这里再兜底
+    [ -n "$layout" ] || die "无法识别 $v 的 headers 布局（srcdir=$SRCDIR）"
     mode="${layout%%:*}"
     log "layout         : $mode"
 
@@ -762,7 +820,10 @@ main() {
             common_name="${rest#*:}"
             info="$(stub_info "$build/Makefile")"
             arch_name="$(basename "${info#*|}")"
-            case "$arch_name" in ""|*/*) arch_name="linux-headers-$v";; esac
+            # include 形式的 stub 没有 O=，别把 common 名当成 arch 名
+            case "$arch_name" in
+                ""|*/*|"$common_name"|Makefile|build) arch_name="$(basename "$build")";;
+            esac
             log "  build        : $build"
             log "  common_name  : $common_name"
             log "  arch_name    : $arch_name"
