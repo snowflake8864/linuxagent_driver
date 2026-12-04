@@ -240,3 +240,46 @@ B) 打包时改写为相对路径（推荐，解压到哪都能编）
   head -5 /usr/src/linux-headers-$(uname -r)/build/Makefile
   含 MAKEARGS := -C /usr/src/...   -> stub（老 Debian）
   是正常内核 Makefile（VERSION = ...） -> 新式，按 pair/self 处理
+
+
+================================================================
+附：直接联网取 headers（--fetch），不用装目标系统
+================================================================
+--download 只会在本机 apt 源里找包，跨发行版/跨版本就不行了。
+--fetch 直接去公网仓库下载 deb，解包后打包，不需要目标系统的任何环境。
+
+用法：
+  # 忘了 Ubuntu 代号就先列一下（也可直接 --list-suites / --suites）
+  sudo ./pack_kernel_headers.sh --list-suites
+
+  # Debian 任意历史版本（含已从 archive 删除的），走 snapshot.debian.org
+  sudo ./pack_kernel_headers.sh --fetch snapshot -V 4.9.0-8-amd64
+
+  # Debian 当前 archive 里还在的版本，走 archive.debian.org 主池/security 池
+  sudo ./pack_kernel_headers.sh --fetch debian -V 4.9.0-13-amd64
+
+  # Ubuntu，走官方 Packages 索引；suite 会自动扩展 -updates / -security
+  sudo ./pack_kernel_headers.sh --fetch ubuntu:jammy -V 5.15.0-181-generic
+  sudo ./pack_kernel_headers.sh --fetch ubuntu:jammy -V 6.2.0-39-generic   # HWE 在 jammy-updates
+
+自动处理的事情：
+  - 按版本号推导包名和架构：
+      4.9.0-8-amd64        -> linux-headers-4.9.0-8-common / -amd64
+                              + linux-kbuild-4.9（scripts 依赖）
+      5.15.0-181-generic   -> linux-headers-5.15.0-181 / -generic
+  - Debian 的 linux-kbuild 优先取与 headers 相同的版本，取不到才用最新
+  - 解包到临时 root，然后走原来的 stub/pair 识别、stub Makefile 改写、
+    外部软链展开（Debian 的 scripts -> ../../lib/linux-kbuild-4.9/scripts）
+  - 最后照常做 unzip -t、symlink 数量、头文件内容、make kernelrelease 校验
+
+实测（2026-12-04）：
+  4.9.0-8-amd64   --fetch snapshot   17M  kernelrelease 4.9.144   编译出 ko
+  4.9.0-13-amd64  --fetch debian     18M  kernelrelease 4.9.228
+  5.15.0-181-generic --fetch ubuntu:jammy  31M  kernelrelease 5.15.199
+
+限制：
+  - snapshot.debian.org / archive.debian.org / archive.ubuntu.com 需要能出网；
+  - Ubuntu 的 pool 目录不允许列目录（403），所以走 dists/<suite>/Packages.gz，
+    必须知道 suite（jammy/noble/focal...），不指定时取本机 VERSION_CODENAME；
+  - Debian 老版本（如 4.9.0-8）已从 archive 主池删除，只能用 snapshot；
+  - Ubuntu 已 EOL 的发行版会退回 old-releases.ubuntu.com 再试一次。

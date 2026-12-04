@@ -28,10 +28,24 @@
 #                      可以是 /usr/src；<ver> 目录本身；或含 build/、source/ 的目录
 #   -o|--out FILE      输出文件，默认 ./linux-headers-<ver>.zip
 #   -f|--format F      zip | tar | both，默认 zip
-#   --download         本地找不到时用 apt-get download 自动拉取
+#   --download         本地找不到时用 apt-get download 自动拉取（依赖本机 apt 源）
+#   --fetch MODE       直接从网络下载 deb，不需要装目标系统，也不需要本机 apt 源
+#                        snapshot        Debian snapshot.debian.org，任意历史版本（最全）
+#                        debian          archive.debian.org 主池 + security 池
+#                        ubuntu:<suite>  Ubuntu 官方源，例如 ubuntu:jammy（自动试 -updates/-security）
+#   --list-suites      列出 Ubuntu/Debian 发行代号（--fetch ubuntu:<suite> 用）
 #   --verify-build     解压后跑 make kernelrelease 验证路径改写是否生效
 #   --keep             保留临时目录
 #   -h|--help
+#
+#   Ubuntu suite 就是发行代号（/etc/os-release 里的 VERSION_CODENAME）：
+#       12.04 precise   14.04 trusty    16.04 xenial    18.04 bionic
+#       20.04 focal     22.04 jammy     24.04 noble     24.10 oracular
+#       25.04 plucky    25.10 questing
+#     记不住就 cat /etc/os-release | grep VERSION_CODENAME
+#
+#   Debian 代号（仅作对照，--fetch snapshot / debian 都不需要写代号）：
+#       8 jessie   9 stretch   10 buster   11 bullseye   12 bookworm   13 trixie
 #
 # 解压后的结构：
 #   <ver>/
@@ -52,7 +66,23 @@ KEEP=0
 WORK=""
 STAGE=""
 
-usage() { sed -n '2,50p' "$0"; }
+usage() { sed -n '2,56p' "$0"; }
+
+list_suites() {
+    cat <<'EOF'
+--fetch ubuntu:<suite> 的 suite 就是发行代号（/etc/os-release 里的 VERSION_CODENAME）：
+
+  Ubuntu:
+    12.04  precise      14.04  trusty       16.04  xenial       18.04  bionic
+    20.04  focal        22.04  jammy        24.04  noble        24.10  oracular
+    25.04  plucky       25.10  questing
+
+  Debian（--fetch snapshot / debian 不用写代号，这里只作对照）：
+    8 jessie   9 stretch   10 buster   11 bullseye   12 bookworm   13 trixie
+
+记不住也可以直接查本机：cat /etc/os-release | grep VERSION_CODENAME
+EOF
+}
 
 log()  { printf '[pack] %s\n' "$*"; }
 warn() { printf '[pack][WARN] %s\n' "$*" >&2; }
@@ -75,6 +105,8 @@ parse_args() {
             -o|--out)     OUT="$2"; shift 2;;
             -f|--format)  FORMAT="$2"; shift 2;;
             --download)   DO_DOWNLOAD=1; shift;;
+            --fetch)      [ $# -ge 2 ] || { echo "--fetch 需要参数" >&2; exit 2; }; FETCH="$2"; shift 2;;
+            --list-suites|--suites) list_suites; exit 0;;
             --verify-build) VERIFY_BUILD=1; shift;;
             --keep)       KEEP=1; shift;;
             -h|--help)    usage; exit 0;;
@@ -178,6 +210,10 @@ probe_layout() {
     if [ -n "$g" ] && [ -z "$c" ]; then
         c="$(find_common_beside "$d" "$v" "$g" || true)"
     fi
+    # Debian 的 arch 包本身就是 build 树（linux-headers-<ver>-<arch>）
+    if [ -z "$build" ] && [ -n "$g" ]; then
+        build="$g"
+    fi
 
     # 1) 老 Debian stub：Makefile 里硬编码 /usr/src
     if [ -n "$build" ] && is_stub_makefile "$build/Makefile"; then
@@ -236,6 +272,9 @@ apt_download_headers() {
         log "尝试 apt-get download: $pair"
         # shellcheck disable=SC2086
         if ( cd "$d/dl" && apt-get download $pair >/dev/null 2>&1 ); then
+            # Debian 9 的 headers 需要额外的 linux-kbuild-4.9（scripts 软链指向它）
+            # shellcheck disable=SC2086
+            ( cd "$d/dl" && apt-get download "linux-kbuild-$base" >/dev/null 2>&1 ) || true
             local ok=1 f
             for f in "$d/dl"/*.deb; do
                 [ -f "$f" ] || { ok=0; break; }
@@ -275,6 +314,166 @@ resolve_sources() {
 }
 
 # ---------------------------------------------------------------------------
+# 直接从网络下载 deb（不需要和目标系统同发行版，也不需要本机 apt 源）
+#   --fetch snapshot       Debian snapshot.debian.org（任意历史版本，最全）
+#   --fetch debian         archive.debian.org 主池 + security 池
+#   --fetch ubuntu:jammy   Ubuntu 官方 Packages 索引（可带 -updates/-security）
+# ---------------------------------------------------------------------------
+FETCH=""
+
+fetch_arch() {
+    local v="$1"
+    case "$v" in
+        *-amd64)   echo amd64; return;;
+        *-arm64)   echo arm64; return;;
+        *-i386)    echo i386; return;;
+        *-armhf)   echo armhf; return;;
+        *-ppc64el) echo ppc64el; return;;
+        *-s390x)   echo s390x; return;;
+    esac
+    dpkg --print-architecture 2>/dev/null || uname -m
+}
+
+fetch_base() {
+    local v="$1"
+    case "$v" in
+        *-generic) echo "${v%-generic}";;
+        *-amd64|*-arm64|*-i386|*-armhf|*-ppc64el|*-s390x) echo "${v%-*}";;
+        *) echo "$v";;
+    esac
+}
+
+fetch_get() { curl -fsSL --max-time 300 -o "$2" "$1"; }
+
+fetch_one_deb() {
+    local url="$1" name="$2"
+    log "下载: $name"
+    fetch_get "$url" "$WORK/debs/$name" || { warn "下载失败: $url"; return 1; }
+}
+
+# Debian 的 scripts 来自 linux-kbuild-<major.minor> 包（4.9.0-8 -> linux-kbuild-4.9）
+kbuild_pkg() { printf 'linux-kbuild-%s\n' "$(printf '%s' "$1" | cut -d. -f1,2)"; }
+
+# snapshot.debian.org：按二进制包名 + 版本 + 架构取文件 hash
+fetch_snapshot() {
+    local v="$1" base="$2" arch="$3" pkg ver vers row hash hint=""
+    for pkg in "linux-headers-$base-common" "linux-headers-$v" "$(kbuild_pkg "$base")"; do
+        vers="$(curl -fsSL --max-time 60 "https://snapshot.debian.org/mr/binary/$pkg/" 2>/dev/null \
+               | grep -o '"binary_version":"[^"]*"' | cut -d'"' -f4)"
+        # kbuild 尽量取与 headers 相同的版本，取不到再退回最新
+        if [ -n "$hint" ] && printf '%s\n' "$vers" | grep -qx "$hint"; then
+            ver="$hint"
+        else
+            ver="$(printf '%s\n' "$vers" | sort -V | tail -n1)"
+        fi
+        [ -n "$hint" ] || hint="$ver"
+        if [ -z "$ver" ]; then
+            warn "snapshot 没有 $pkg，跳过"
+            continue
+        fi
+        row="$(curl -fsSL --max-time 60 "https://snapshot.debian.org/mr/binary/$pkg/$ver/binfiles" 2>/dev/null \
+               | grep -o '{"architecture":"[^"]*","hash":"[^"]*"}' \
+               | grep -E "\"architecture\":\"($arch|all)\"" | head -n1)"
+        hash="$(printf '%s' "$row" | sed 's/.*"hash":"\([^"]*\)".*/\1/')"
+        if [ -z "$hash" ]; then
+            warn "$pkg $ver 没有 $arch/all 包，跳过"
+            continue
+        fi
+        fetch_one_deb "https://snapshot.debian.org/file/$hash" "${pkg}_${ver}.deb" || return 1
+    done
+}
+
+# archive.debian.org 的 pool 目录列表
+fetch_debian_pool() {
+    local v="$1" base="$2" arch="$3"
+    local url idx i=0 pkg fn got_arch=0
+    for url in "https://archive.debian.org/debian/pool/main/l/linux" \
+               "https://archive.debian.org/debian-security/pool/updates/main/l/linux"; do
+        i=$((i + 1))
+        idx="$WORK/idx_pool_$i.html"
+        curl -fsSL --max-time 300 -o "$idx" "$url/" 2>/dev/null || continue
+        # 先确认这个池里有没有目标版本；没有就直接换下一个池，不白下 kbuild/common
+        fn="$(grep -o "linux-headers-${v}_[^\"<]*_\(${arch}\|all\)\.deb" "$idx" 2>/dev/null | sort -V | tail -n1)"
+        [ -n "$fn" ] || continue
+        fetch_one_deb "$url/$(basename "$fn")" "$(basename "$fn")" || return 1
+        got_arch=1
+        for pkg in "linux-headers-$base-common" "linux-headers-$base" \
+                   "$(kbuild_pkg "$base")"; do
+            fn="$(grep -o "${pkg}_[^\"<]*_\(${arch}\|all\)\.deb" "$idx" 2>/dev/null | sort -V | tail -n1)"
+            [ -n "$fn" ] || continue
+            fetch_one_deb "$url/$(basename "$fn")" "$(basename "$fn")" || return 1
+        done
+        [ "$got_arch" -eq 1 ] && return 0
+    done
+    return 1
+}
+
+# Ubuntu 官方仓库：从 dists/<suite>/main/binary-<arch>/Packages.gz 查 Filename
+fetch_ubuntu() {
+    local spec="$1" v="$2" base="$3" arch="$4"
+    local suite="${spec#ubuntu}"
+    suite="${suite#:}"
+    if [ -z "$suite" ]; then
+        suite="$( . /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}" )"
+    fi
+    [ -n "$suite" ] || die "--fetch ubuntu 需要指定 suite，例如 --fetch ubuntu:jammy"
+
+    local s host pkg fn ok
+    for s in "$suite" "$suite-updates" "$suite-security"; do
+        for host in "http://archive.ubuntu.com/ubuntu" "http://old-releases.ubuntu.com/ubuntu"; do
+            curl -fsSL --max-time 300 -o "$WORK/Packages.gz" \
+                "$host/dists/$s/main/binary-$arch/Packages.gz" 2>/dev/null || continue
+            ok=1
+            for pkg in "linux-headers-$base" "linux-headers-$v"; do
+                fn="$(gzip -dc "$WORK/Packages.gz" | awk -v p="$pkg" '
+                    BEGIN { RS=""; FS="\n" }
+                    {
+                        hit = 0; f = ""
+                        for (i = 1; i <= NF; i++) {
+                            if ($i == "Package: " p) hit = 1
+                            if ($i ~ /^Filename: /) f = substr($i, 11)
+                        }
+                        if (hit && f != "") { print f; exit }
+                    }')"
+                if [ -z "$fn" ]; then ok=0; break; fi
+                fetch_one_deb "$host/$fn" "$(basename "$fn")" || { ok=0; break; }
+            done
+            [ "$ok" -eq 1 ] && { log "ubuntu suite: $s"; return 0; }
+        done
+    done
+    return 1
+}
+
+fetch_headers() {
+    local spec="$1" v="$2" arch base
+    command -v curl >/dev/null 2>&1 || die "--fetch 需要 curl"
+    command -v dpkg-deb >/dev/null 2>&1 || die "--fetch 需要 dpkg-deb（dpkg 包）"
+    arch="$(fetch_arch "$v")"
+    base="$(fetch_base "$v")"
+    mkdir -p "$WORK/debs" "$WORK/netroot"
+    log "fetch          : $spec (arch=$arch base=$base)"
+
+    case "$spec" in
+        snapshot)  fetch_snapshot "$v" "$base" "$arch" || die "snapshot 下载失败";;
+        debian)    fetch_debian_pool "$v" "$base" "$arch" || \
+                   die "archive.debian.org 没有 $v；历史版本请用 --fetch snapshot";;
+        ubuntu*)   fetch_ubuntu "$spec" "$v" "$base" "$arch" || die "Ubuntu 源里找不到 $v";;
+        *) die "--fetch 支持 snapshot | debian | ubuntu:<suite>";;
+    esac
+
+    local f n=0
+    for f in "$WORK"/debs/*.deb; do
+        [ -f "$f" ] || continue
+        dpkg-deb -x "$f" "$WORK/netroot" || die "解包失败: $f"
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] || die "没有下载到任何 deb"
+    [ -d "$WORK/netroot/usr/src" ] || die "下载的包里没有 usr/src"
+    SRCDIR="$WORK/netroot/usr/src"
+    log "已解包 $n 个 deb -> $SRCDIR"
+}
+
+# ---------------------------------------------------------------------------
 # staging
 # ---------------------------------------------------------------------------
 copy_tree() {
@@ -287,6 +486,34 @@ copy_tree() {
 }
 
 count_links() { find "$1" -type l 2>/dev/null | wc -l | tr -d ' '; }
+
+# Debian 9 的 headers 里 scripts -> ../../lib/linux-kbuild-4.9/scripts，
+# 指向包外（linux-kbuild-4.9 包）。这种链接搬到别处必然断，
+# 这里用真实内容替换，保证 zip 自包含。
+materialize_links() {
+    local src="$1" dst="$2"
+    local l rel target escaped=0
+    while IFS= read -r l; do
+        # 在 staging 里已经能解析：说明相对链接在包内是有效的，保留
+        if [ -e "$l" ]; then
+            continue
+        fi
+        rel="${l#$dst/}"
+        target="$(readlink -f "$src/$rel" 2>/dev/null || true)"
+        if [ -z "$target" ] || [ ! -e "$target" ]; then
+            warn "断链（打包后仍不可用）: $rel"
+            continue
+        fi
+        case "$target" in
+            "$src"/*) continue ;;
+        esac
+        rm -f "$l"
+        cp -a "$target" "$l" || die "展开外部软链失败: $rel"
+        escaped=$((escaped + 1))
+    done < <(find "$dst" -type l)
+    [ "$escaped" -gt 0 ] && log "展开指向包外的软链: $escaped 个"
+    return 0
+}
 
 find_common_dir() {
     # $1=<ver> 目录（build 的父目录或 srcdir） $2=common_name
@@ -312,7 +539,9 @@ make_stage_from_pair() {
         [ "$cname" = "$gname" ] && cname="$gname.common"
         log "复制 common : $com -> headers/$cname"
         copy_tree "$com" "$STAGE/$v/headers/$cname"
+        materialize_links "$com" "$STAGE/$v/headers/$cname"
     fi
+    materialize_links "$gen" "$STAGE/$v/headers/$gname"
     ln -sfn "headers/$gname" "$STAGE/$v/build"
 }
 
@@ -322,6 +551,7 @@ make_stage_from_self() {
     mkdir -p "$STAGE/$v/headers"
     log "复制自包含树: $tree -> headers/$tname"
     copy_tree "$tree" "$STAGE/$v/headers/$tname"
+    materialize_links "$tree" "$STAGE/$v/headers/$tname"
     ln -sfn "headers/$tname" "$STAGE/$v/build"
 }
 
@@ -356,6 +586,8 @@ make_stage_from_stub() {
     copy_tree "$build" "$STAGE/$v/headers/$arch_name"
     log "复制 common : $com -> headers/$common_name"
     copy_tree "$com" "$STAGE/$v/headers/$common_name"
+    materialize_links "$com" "$STAGE/$v/headers/$common_name"
+    materialize_links "$build" "$STAGE/$v/headers/$arch_name"
 
     patch_stub_makefile "$STAGE/$v/headers/$arch_name/Makefile" "$common_name"
     ln -sfn "headers/$arch_name" "$STAGE/$v/build"
@@ -487,7 +719,6 @@ main() {
     parse_args "$@"
     local v="$VERSION"
 
-    [ -d "$SRCDIR" ] || die "srcdir 不存在: $SRCDIR"
     if [ -z "$OUT" ]; then
         OUT="$(pwd)/linux-headers-$v.zip"
     fi
@@ -503,6 +734,10 @@ main() {
     mkdir -p "$STAGE"
 
     log "kernel version : $v"
+    if [ -n "$FETCH" ]; then
+        fetch_headers "$FETCH" "$v"
+    fi
+    [ -d "$SRCDIR" ] || die "srcdir 不存在: $SRCDIR"
     log "srcdir         : $SRCDIR"
 
     local layout mode
